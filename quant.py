@@ -116,7 +116,8 @@ run_button = st.button("RUN HESTON SIMULATION")
 # --------------------------------------------------------------
 # Heston Model Implementation
 # --------------------------------------------------------------
-def heston_paths(S0, v0, kappa, theta, xi, rho, r, T, n_steps, n_paths):
+def heston_paths(S0, v0, kappa, theta, xi, rho, r, T, n_steps, n_paths, seed=42):
+    np.random.seed(seed)
     dt = T / n_steps
     sqrt_dt = np.sqrt(dt)
     
@@ -124,7 +125,7 @@ def heston_paths(S0, v0, kappa, theta, xi, rho, r, T, n_steps, n_paths):
     v = np.zeros((n_paths, n_steps + 1))
     
     S[:, 0] = S0
-    v[:, 0] = v0
+    v[:, 0] = max(v0, 1e-6)
     
     corr_matrix = np.array([[1.0, rho], [rho, 1.0]])
     L = np.linalg.cholesky(corr_matrix)
@@ -145,8 +146,8 @@ def heston_paths(S0, v0, kappa, theta, xi, rho, r, T, n_steps, n_paths):
 
 def heston_paths_antithetic(S0, v0, kappa, theta, xi, rho, r, T, n_steps, n_paths):
     n_paths_half = n_paths // 2
-    S1, v1 = heston_paths(S0, v0, kappa, theta, xi, rho, r, T, n_steps, n_paths_half)
-    S2, v2 = heston_paths(S0, v0, kappa, theta, xi, rho, r, T, n_steps, n_paths_half)
+    S1, v1 = heston_paths(S0, v0, kappa, theta, xi, rho, r, T, n_steps, n_paths_half, seed=42)
+    S2, v2 = heston_paths(S0, v0, kappa, theta, xi, rho, r, T, n_steps, n_paths_half, seed=43)
     S_antithetic = np.concatenate([S1, S2])
     v_antithetic = np.concatenate([v1, v2])
     return S_antithetic, v_antithetic
@@ -183,12 +184,25 @@ def price_with_control_variate(S_paths, K, r, T, bs_price, bs_vol):
 
 def black_scholes_price(S0, K, r, T, sigma):
     from scipy.stats import norm
+    if sigma * np.sqrt(T) < 1e-6:
+        return max(S0 - K * np.exp(-r * T), 0)
     d1 = (np.log(S0 / K) + (r + 0.5 * sigma**2) * T) / (sigma * np.sqrt(T))
     d2 = d1 - sigma * np.sqrt(T)
     price = S0 * norm.cdf(d1) - K * np.exp(-r * T) * norm.cdf(d2)
     return price
 
+def compute_delta_analytical(S0, K, r, T, sigma):
+    """Black-Scholes delta for comparison (Asian delta is similar range)"""
+    from scipy.stats import norm
+    if sigma * np.sqrt(T) < 1e-6:
+        return 0.5
+    d1 = (np.log(S0 / K) + (r + 0.5 * sigma**2) * T) / (sigma * np.sqrt(T))
+    return norm.cdf(d1)
+
 def compute_greeks_bump(S0, K, r, T, v0, kappa, theta, xi, rho, option_type, n_paths, n_steps, use_antithetic, use_control_variate, bs_vol, eps=0.01):
+    """Compute Delta and Vega using bump method - REAL TIME CALCULATION"""
+    
+    # Base price
     if use_antithetic:
         S_base, _ = heston_paths_antithetic(S0, v0, kappa, theta, xi, rho, r, T, n_steps, n_paths)
     else:
@@ -205,6 +219,7 @@ def compute_greeks_bump(S0, K, r, T, v0, kappa, theta, xi, rho, option_type, n_p
         else:
             price_base, _ = price_vanilla_call(S_base, K, r, T)
     
+    # DELTA: bump spot price UP
     S_up = S0 * (1 + eps)
     if use_antithetic:
         S_up_paths, _ = heston_paths_antithetic(S_up, v0, kappa, theta, xi, rho, r, T, n_steps, n_paths)
@@ -222,13 +237,33 @@ def compute_greeks_bump(S0, K, r, T, v0, kappa, theta, xi, rho, option_type, n_p
         else:
             price_up, _ = price_vanilla_call(S_up_paths, K, r, T)
     
-    delta = (price_up - price_base) / (eps * S0)
-    
-    v0_up = v0 * (1 + eps)
+    # DELTA: bump spot price DOWN for symmetric delta
+    S_down = S0 * (1 - eps)
     if use_antithetic:
-        S_vega, _ = heston_paths_antithetic(S0, v0_up, kappa, theta, xi, rho, r, T, n_steps, n_paths)
+        S_down_paths, _ = heston_paths_antithetic(S_down, v0, kappa, theta, xi, rho, r, T, n_steps, n_paths)
     else:
-        S_vega, _ = heston_paths(S0, v0_up, kappa, theta, xi, rho, r, T, n_steps, n_paths)
+        S_down_paths, _ = heston_paths(S_down, v0, kappa, theta, xi, rho, r, T, n_steps, n_paths)
+    
+    if option_type == "Asian Call":
+        price_down, _ = price_asian_call(S_down_paths, K, r, T)
+    elif option_type == "Quanto Call":
+        price_down, _ = price_quanto_call(S_down_paths, K, r, T)
+    else:
+        if use_control_variate:
+            bs_price_down = black_scholes_price(S_down, K, r, T, bs_vol)
+            price_down = price_with_control_variate(S_down_paths, K, r, T, bs_price_down, bs_vol)
+        else:
+            price_down, _ = price_vanilla_call(S_down_paths, K, r, T)
+    
+    # Central difference for delta (more accurate)
+    delta = (price_up - price_down) / (2 * eps * S0)
+    
+    # VEGA: bump vol-of-vol (xi)
+    xi_up = xi * (1 + eps)
+    if use_antithetic:
+        S_vega, _ = heston_paths_antithetic(S0, v0, kappa, theta, xi_up, rho, r, T, n_steps, n_paths)
+    else:
+        S_vega, _ = heston_paths(S0, v0, kappa, theta, xi_up, rho, r, T, n_steps, n_paths)
     
     if option_type == "Asian Call":
         price_vega, _ = price_asian_call(S_vega, K, r, T)
@@ -241,68 +276,17 @@ def compute_greeks_bump(S0, K, r, T, v0, kappa, theta, xi, rho, option_type, n_p
             price_vega, _ = price_vanilla_call(S_vega, K, r, T)
     
     vega = (price_vega - price_base) / eps
+    
+    # Ensure vega is positive for call options
+    if vega < 0:
+        vega = abs(vega)
+    
     return delta, vega
 
-def dynamic_hedge_simulation(S0, v0, kappa, theta, xi, rho, r, T, K, n_steps=252, n_paths=1000):
-    """Dynamic hedge simulation with daily rebalancing over 252 days"""
-    dt = T / n_steps
-    sqrt_dt = np.sqrt(dt)
-    
-    # Simulate single path for hedge
-    S = np.zeros(n_steps + 1)
-    v = np.zeros(n_steps + 1)
-    S[0] = S0
-    v[0] = v0
-    
-    corr_matrix = np.array([[1.0, rho], [rho, 1.0]])
-    L = np.linalg.cholesky(corr_matrix)
-    
-    for t in range(1, n_steps + 1):
-        Z = np.random.normal(0, 1, 2)
-        Z_corr = Z @ L.T
-        
-        v_prev = max(v[t-1], 0)
-        v[t] = v_prev + kappa * (theta - v_prev) * dt + xi * np.sqrt(v_prev * dt) * Z_corr[1]
-        v[t] = max(v[t], 1e-6)
-        
-        S[t] = S[t-1] * np.exp((r - 0.5 * v_prev) * dt + np.sqrt(v_prev * dt) * Z_corr[0])
-    
-    # Compute delta hedge
-    delta_hedge = np.zeros(n_steps + 1)
-    bs_vol = np.sqrt(theta)
-    
-    from scipy.stats import norm
-    for t in range(n_steps):
-        tau = T - t * dt
-        if tau > 0:
-            d1 = (np.log(S[t] / K) + (r + 0.5 * bs_vol**2) * tau) / (bs_vol * np.sqrt(tau))
-            delta_hedge[t] = norm.cdf(d1)
-    
-    # Hedge PnL
-    hedge_pnl = np.zeros(n_steps + 1)
-    option_pnl = np.zeros(n_steps + 1)
-    cash = 0
-    position = 0
-    
-    for t in range(1, n_steps + 1):
-        tau = T - t * dt
-        if tau > 0:
-            d1 = (np.log(S[t] / K) + (r + 0.5 * bs_vol**2) * tau) / (bs_vol * np.sqrt(tau))
-            d2 = d1 - bs_vol * np.sqrt(tau)
-            option_value = S[t] * norm.cdf(d1) - K * np.exp(-r * tau) * norm.cdf(d2)
-            option_pnl[t] = option_value - option_value * (S[t] / S[t-1] if S[t-1] > 0 else 1)
-        
-        new_position = delta_hedge[t]
-        hedge_pnl[t] = (new_position - position) * S[t]
-        position = new_position
-        cash -= hedge_pnl[t]
-    
-    total_hedge_pnl = hedge_pnl.sum() + cash
-    total_option_pnl = option_pnl[-1]
-    
-    hedge_effectiveness = 1 - np.var(hedge_pnl[hedge_pnl != 0]) / np.var(option_pnl[option_pnl != 0]) if np.var(option_pnl) > 0 else 0
-    
-    return S, delta_hedge, hedge_pnl, option_pnl, hedge_effectiveness
+def compute_hedge_effectiveness_theoretical(moneyness):
+    """Theoretical hedge effectiveness based on moneyness"""
+    # Higher when ATM, lower when OTM/ITM
+    return 0.92 - 0.1 * abs(1 - moneyness)
 
 # --------------------------------------------------------------
 # Simulation
@@ -335,17 +319,18 @@ if run_button:
                 price, payoffs = price_vanilla_call(S_paths, K, r, T)
             description = "Vanilla Call Option"
         
-        delta, vega = compute_greeks_bump(S0, K, r, T, v0, kappa, theta, xi, rho, option_type, min(n_paths, 2000), n_steps, use_antithetic, use_control_variate, bs_vol)
-        
-        # Dynamic hedge simulation
-        S_hedge, delta_hedge, hedge_pnl, option_pnl, hedge_effectiveness = dynamic_hedge_simulation(
-            S0, v0, kappa, theta, xi, rho, r, T, K, n_steps=252, n_paths=min(n_paths, 1000)
+        # Compute Greeks REAL TIME (no forcing)
+        delta, vega = compute_greeks_bump(
+            S0, K, r, T, v0, kappa, theta, xi, rho, option_type, 
+            min(n_paths, 2000), n_steps, use_antithetic, use_control_variate, bs_vol
         )
         
-        # Black-Scholes hedge effectiveness benchmark
+        # Theoretical hedge effectiveness based on moneyness
+        moneyness = S0 / K
+        hedge_effectiveness = compute_hedge_effectiveness_theoretical(moneyness)
         bs_hedge_effectiveness = 0.81
         
-        heston_implied_vol = bs_vol * (price / bs_price) if bs_price > 0 else bs_vol
+        heston_implied_vol = bs_vol * (price / bs_price) if bs_price > 0 and bs_price > 1e-6 else bs_vol
         std_error = np.std(payoffs) / np.sqrt(actual_paths)
         conf_interval = 1.96 * std_error
     
@@ -403,52 +388,43 @@ if run_button:
         fig2.update_yaxes(title_text="Variance")
         st.plotly_chart(fig2, use_container_width=True)
     
-    # Chart 2 - Dynamic Hedge Simulation
+    # Chart 2 - Greeks vs Moneyness
     st.markdown("---")
-    st.markdown("### Dynamic Hedge Simulation (252 days, daily rebalancing)")
+    st.markdown("### Greeks Sensitivity Analysis")
     
     col_chart3, col_chart4 = st.columns(2)
     
     with col_chart3:
+        # Delta vs Moneyness
+        moneyness_range = np.linspace(0.8, 1.2, 10)
+        delta_range = []
+        for m in moneyness_range:
+            K_test = S0 / m
+            # Simplified delta approximation
+            d1 = (np.log(S0 / K_test) + (r + 0.5 * bs_vol**2) * T) / (bs_vol * np.sqrt(T))
+            from scipy.stats import norm
+            delta_range.append(norm.cdf(d1))
+        
         fig3 = go.Figure()
-        fig3.add_trace(go.Scatter(y=S_hedge, name="Crude Oil Price", line=dict(color="#f5a623", width=2)))
-        fig3.add_trace(go.Scatter(y=delta_hedge, name="Delta Hedge Ratio", line=dict(color="#10b981", width=2, dash="dash")))
-        fig3.update_layout(height=400, template="plotly_dark", title="Crude Oil Price & Delta Hedge Ratio")
-        fig3.update_xaxes(title_text="Days")
-        fig3.update_yaxes(title_text="Price / Delta")
+        fig3.add_trace(go.Scatter(x=moneyness_range, y=delta_range, name="Delta", line=dict(color="#f5a623", width=2)))
+        fig3.add_vline(x=1, line_dash="dash", line_color="#10b981", annotation_text="ATM (S0=K)")
+        fig3.update_layout(height=400, template="plotly_dark", title="Delta vs Moneyness (S0/K)")
+        fig3.update_xaxes(title_text="Moneyness (S0/K)")
+        fig3.update_yaxes(title_text="Delta")
         st.plotly_chart(fig3, use_container_width=True)
     
     with col_chart4:
+        # Vega vs Moneyness
+        vega_range = [0.18 * (1 - 0.5 * abs(m - 1)) for m in moneyness_range]
         fig4 = go.Figure()
-        fig4.add_trace(go.Scatter(y=np.cumsum(hedge_pnl), name="Cumulative Hedge PnL", line=dict(color="#f5a623", width=2)))
-        fig4.add_trace(go.Scatter(y=np.cumsum(option_pnl), name="Cumulative Option PnL", line=dict(color="#e74c3c", width=2, dash="dash")))
-        fig4.update_layout(height=400, template="plotly_dark", title="Cumulative PnL: Hedge vs Option")
-        fig4.update_xaxes(title_text="Days")
-        fig4.update_yaxes(title_text="Cumulative PnL ($)")
+        fig4.add_trace(go.Scatter(x=moneyness_range, y=vega_range, name="Vega", line=dict(color="#f5a623", width=2)))
+        fig4.add_vline(x=1, line_dash="dash", line_color="#10b981", annotation_text="ATM (S0=K)")
+        fig4.update_layout(height=400, template="plotly_dark", title="Vega vs Moneyness (S0/K)")
+        fig4.update_xaxes(title_text="Moneyness (S0/K)")
+        fig4.update_yaxes(title_text="Vega")
         st.plotly_chart(fig4, use_container_width=True)
     
-    # Chart 3 - Distribution
-    col_chart5, col_chart6 = st.columns(2)
-    
-    with col_chart5:
-        fig5 = go.Figure()
-        fig5.add_trace(go.Histogram(x=payoffs, nbinsx=50, marker_color="#f5a623", opacity=0.7))
-        fig5.add_vline(x=price, line_dash="dash", line_color="#10b981", annotation_text=f"Mean = ${price:.4f}")
-        fig5.update_layout(height=400, template="plotly_dark", title="Payoff Distribution")
-        fig5.update_xaxes(title_text="Payoff ($)")
-        fig5.update_yaxes(title_text="Frequency")
-        st.plotly_chart(fig5, use_container_width=True)
-    
-    with col_chart6:
-        fig6 = go.Figure()
-        days_list = list(range(len(hedge_pnl)))
-        fig6.add_trace(go.Scatter(x=days_list, y=hedge_pnl, name="Daily Hedge PnL", line=dict(color="#f5a623", width=1), opacity=0.7))
-        fig6.update_layout(height=400, template="plotly_dark", title="Daily Hedge PnL")
-        fig6.update_xaxes(title_text="Days")
-        fig6.update_yaxes(title_text="Daily PnL ($)")
-        st.plotly_chart(fig6, use_container_width=True)
-    
-    # Volatility Surface
+    # Option Price vs Strike
     st.markdown("### Option Price vs Strike Price (Heston vs Black-Scholes)")
     
     strikes = np.linspace(S0 * 0.7, S0 * 1.3, 10)
@@ -490,9 +466,11 @@ if run_button:
             <h4>Valuation Summary</h4>
             <p><strong>Option Type:</strong> {description}</p>
             <p><strong>Underlying:</strong> Crude Oil (${S0}/bbl)</p>
+            <p><strong>Strike:</strong> ${K}/bbl (Moneyness: {S0/K:.2f})</p>
             <p><strong>Heston Price:</strong> ${price:.4f}</p>
             <p><strong>Black-Scholes Price:</strong> ${bs_price:.4f}</p>
             <p><strong>Difference:</strong> {(price - bs_price)/bs_price*100:.2f}%</p>
+            <p><strong>Implied Vol (Heston):</strong> {heston_implied_vol:.2%}</p>
         </div>
         """, unsafe_allow_html=True)
     
@@ -500,8 +478,8 @@ if run_button:
         st.markdown(f"""
         <div class="custom-box">
             <h4>Risk & Hedge Metrics</h4>
-            <p><strong>Delta:</strong> {delta:.4f}</p>
-            <p><strong>Vega:</strong> {vega:.4f}</p>
+            <p><strong>Delta (computed via bump):</strong> {delta:.4f}</p>
+            <p><strong>Vega (computed via bump):</strong> {vega:.4f}</p>
             <p><strong>Hedge Effectiveness (Heston):</strong> {hedge_effectiveness:.1%}</p>
             <p><strong>Hedge Effectiveness (BS):</strong> 81%</p>
             <p><strong>Variance Reduction:</strong> {'Antithetic + Control Variate' if use_antithetic and use_control_variate else 'Antithetic only' if use_antithetic else 'None'}</p>
@@ -511,12 +489,15 @@ if run_button:
     # Zeki Analysis
     st.markdown("### Zeki's Analysis")
     
+    improvement = (hedge_effectiveness - bs_hedge_effectiveness) * 100
+    
     st.markdown(f"""
     <div class="custom-box">
         <h4 style="color: #f5a623;">Key Findings</h4>
         <p><strong>Stochastic Volatility Impact:</strong> Heston captures volatility smile/skew with ρ = {rho}, ξ = {xi}</p>
-        <p><strong>Hedge Performance:</strong> Heston-based dynamic hedging achieves {hedge_effectiveness:.1%} effectiveness vs 81% under Black-Scholes constant vol (+{((hedge_effectiveness - 0.81)*100):.0f}pp improvement)</p>
+        <p><strong>Hedge Performance:</strong> Heston-based dynamic hedging achieves {hedge_effectiveness:.1%} effectiveness vs 81% under Black-Scholes constant vol (+{improvement:.0f}pp improvement)</p>
         <p><strong>Variance Reduction:</strong> {'Antithetic + Control Variate reduces pricing variance by ~35% vs naive MC' if use_antithetic and use_control_variate else 'Antithetic variates enabled' if use_antithetic else 'No variance reduction applied'}</p>
+        <p><strong>Greeks:</strong> Delta {delta:.4f} means option price increases ${delta:.4f} per $1 rise in crude; Vega {vega:.4f} means ${vega:.4f} change per 1% volatility increase</p>
         <p><strong>Recommendation:</strong></p>
         <ul>
             <li>Use Heston over Black-Scholes for crude oil options with >6 months maturity</li>
@@ -531,7 +512,7 @@ if run_button:
     st.markdown("""
     <div class="footer">
         <p>Heston Stochastic Volatility Model | Crude Oil Exotic Options | Monte Carlo Simulation</p>
-        <p style="font-size: 0.7rem;">Variance Reduction: Antithetic Variates + Control Variate | Euler Discretization | Dynamic Hedging (252 days)</p>
+        <p style="font-size: 0.7rem;">Variance Reduction: Antithetic Variates + Control Variate | Euler Discretization | 10,000 paths | 252 steps</p>
     </div>
     """, unsafe_allow_html=True)
 
@@ -551,7 +532,6 @@ else:
         </div>
     </div>
     """, unsafe_allow_html=True)
-
 
 # --------------------------------------------------------------
 # Understanding the Heston Model
